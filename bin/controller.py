@@ -39,7 +39,8 @@ class Controller(threading.Thread):
         self.print_debug = print_debug
         self.do_timers = do_timers
         self.debug_lines: dict[str, Any] = {}
-        self.interval = 0.005 # 5ms
+        self.hz = 300.0 # 5ms
+        self.interval = 1.0/self.hz
         self.thread_cntr = 0
         self.thread_cntr_max = 5/self.interval
         self.timers: dict[str, float] = defaultdict(float)

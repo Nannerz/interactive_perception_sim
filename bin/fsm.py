@@ -26,15 +26,12 @@ class FSM:
         self.sim_lock = controller.sim_lock
         self.do_timers = controller.do_timers
         self.interval = controller.interval
-        per_sec = self.interval
         self.initial_pos = initial_pos
         self.initial_orn = initial_orn
         self.no_move = no_move
 
         self.max_speed = 0.15
         self.prev_speed = np.zeros(6)
-        self.prev_wiggle = np.zeros(6)
-        self.prev_yaw = np.zeros(6)
 
         # Flags
         self.done = False
@@ -42,18 +39,7 @@ class FSM:
         self.is_touching = False
         self.doing_wiggle = False
         self.align_axes = False
-
-        # Wiggle
-        self.wiggle_cntr = 0
-        self.wiggle_dir = 1
-        self.wiggles_before_align = 3
-        self.wiggle_total_cntr = 0
-        wiggles_per_sec = 2.0
-        wiggle_kp = 250.0
-        self.wiggle_max = math.ceil(1/self.interval * 1/wiggles_per_sec) + (4 - math.ceil(1/self.interval * 1/wiggles_per_sec) % 4)
-        self.wiggle_w_yaw = wiggle_kp/self.wiggle_max * per_sec
-        self.wiggle_w_pitch = wiggle_kp/self.wiggle_max * per_sec
-        print(f"DEBUG wiggle_max: {self.wiggle_max}, wiggle_w_yaw: {self.wiggle_w_yaw:.4f}, wiggle_w_pitch: {self.wiggle_w_pitch:.4f}")
+        self.force_startup = True
 
         self.align_pos_world = np.zeros(3)
         self.align_quat_world = np.zeros(4)
@@ -64,9 +50,12 @@ class FSM:
         # Force/torque
         self.ft_contact_wrist = np.zeros(6)
         self.ft_ema = np.zeros(6)
-        self.ft_contact_sum = np.zeros((1, 6))
         self.ft_avg = np.zeros((1, 6))
         self.alpha_ft_ema = 0.9
+
+        self.N = 100
+        self.ft_buf = np.zeros((self.N, 6))
+        self.ft_idx = 0
 
         self.kp = {
             "z_initial": 0.8,
@@ -86,8 +75,8 @@ class FSM:
 
         self.thresh = {
             "fx": 0.01,  # threshold for force in x direction (pitch algn, unused)
-            "fz": -0.09,  # threshold for force in z direction (touch)
-            "fz_max": -0.15,  # threshold for force in z direction
+            "fz": -0.23,  # threshold for force in z direction (touch)
+            "fz_max": -0.50,  # threshold for force in z direction
             "fz_min": -0.05,
             "fy": 0.0015,  # threshold for force in y direction (yaw algn)
             "tx": 0.0012,
@@ -259,98 +248,109 @@ class FSM:
         # Move in the z direction to maintain light contact with object
         twist_contact = self.do_keep_contact()
         
-        twist_wiggle = np.zeros(6)
-        twist_yaw = np.zeros(6)
-        twist_pitch = np.zeros(6)
         twist_grab = np.zeros(6)
         twist_roll = np.zeros(6)
+        twist_oneshot = np.zeros(6)
 
-        # First, wiggle to get feeling force & align pitch and yaw with the object
-        # if not self.aligned["axes"] and (self.is_touching or self.doing_wiggle):
         if not self.aligned["axes"] and self.touched_once:
-            twist_wiggle = self.do_wiggle()
-
+        # if not self.aligned["axes"] and self.is_touching:
             self.update_avg_ft()
-
-            # Only start aligning once we have enough samples (self.wiggles_before_align * self.wiggle_max)
-            # if self.wiggle_total_cntr > self.wiggles_before_align and self.is_touching:
-            if self.wiggle_total_cntr > self.wiggles_before_align:
-                twist_yaw = self.do_align_yaw()
-                twist_pitch = self.do_align_pitch()
-
-        if self.aligned["axes"]:
-
-            self.update_avg_ft()
-            relative_pos, relative_angle = self.controller.get_relative_pos(pos_world=self.align_pos_world, quat_world=self.align_quat_world, link_name="wrist")
-            
-            # End if we reach max Z movement
-            if abs(relative_pos[2]) > 0.04:
-                print(f"DEBUG reached max movement, relative pos: {[f"{x:.3f}" for x in relative_pos]}")
-                self.done = True
-                self.state = "done"
-                self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
-                return
-
-            # Roll if TX flips sign or max Y movement reached
-            if abs(relative_pos[1]) >= 0.08:
-                self.max_y = True
-                
-            if self.tx_sign * np.sign(self.ft_ema[tx]) < 0 and not self.tx_flipped:
-                print(f"DEBUG tx flipped!")
-                self.tx_flipped = True
-
-            self.tx_sign = np.sign(self.ft_ema[tx])
-                
-            if self.max_y or self.tx_flipped:
-            # if (self.max_y or abs(self.ft_ema[tx]) < self.thresh["tx"]) and (self.ft_ema[fz] < self.thresh["fz_min"]):
-            # if (self.max_y or self.tx_flipped) and (self.ft_ema[fz] < self.thresh["fz_min"]):
-            # if (self.max_y or (self.tx_flipped and abs(self.ft_ema[tx]) < self.thresh["tx"])) and (self.ft_ema[fz] < self.thresh["fz_min"]):
-            # if (self.max_y or self.tx_flipped) and (self.ft_ema[fz] < self.thresh["fz_min"]):
-                # End if max roll
-                if ((abs(self.prev_roll_angle) > 150.0) 
-                    and (np.sign(self.prev_roll_angle) * np.sign(relative_angle[2])) < 0):
-                    
-                    print(f"DEBUG COULD NOT ALIGN ROLL, stopping. Relative pos: {[f"{x:.3f}" for x in relative_pos]}, relative angle: {[f"{x:.3f}" for x in relative_angle]}, prev angle: {self.prev_roll_angle:.3f}, rel angle: {relative_angle[2]:.3f}")
-                    self.done = True
-                    self.state = "done"
-                    self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
-                    return
-                
-                if abs(self.ft_ema[tz]) > self.thresh["tz"]:
-                    print(f"DEBUG tz TOO HIGH! ENDING")
-                    self.tz_flipped = True
-                    self.done = True
-                    self.state = "done"
-                    self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
-                    return
-                elif self.ft_ema[fz] <= self.thresh["fz_min"]:
-                    self.prev_roll_angle = relative_angle[2]
-                    # print(f"DEBUG doing roll. Relative pos: {[f"{x:.3f}" for x in relative_pos]}, relative angle: {[f"{x:.3f}" for x in relative_angle]}, prev angle: {self.prev_roll_angle:.3f}, rel angle: {relative_angle[2]:.3f}")
-                    self.tz_sign = np.sign(self.ft_ema[tz])
-                    twist_roll = self.do_align_roll()
-                    
-                # self.tz_sign = np.sign(self.ft_ema[tz])
+            if self.force_startup:
+                if self.ft_idx >= self.N - 1:
+                    self.force_startup = False
+                    print("DEBUG startup done")
             else:
-                twist_grab = self.do_align_y()
+                # self.aligned["yaw"] = True if abs(self.ft_ema[fy]) <= self.thresh["fy"] else False
+                # self.aligned["pitch"] = True if abs(self.ft_ema[ty]) <= self.thresh["ty"] else False
+                if abs(self.ft_avg[fy]) <= 0.0005:
+                    self.aligned["yaw"] = True
+                else:
+                    self.aligned["yaw"] = False
+
+                if abs(self.ft_avg[fx]) <= 0.0005:
+                    self.aligned["pitch"] = True
+                else:
+                    self.aligned["pitch"] = False
+
+            if self.aligned["yaw"] and self.aligned["pitch"]:
+                print(f"DEBUG aligned! stopping ...")
+                self.state = "done"
+            else:
+                twist_oneshot = self.test_align()
+
+        # if self.aligned["axes"]:
+
+        #     self.update_avg_ft()
+        #     relative_pos, relative_angle = self.controller.get_relative_pos(pos_world=self.align_pos_world, quat_world=self.align_quat_world, link_name="wrist")
+            
+        #     # End if we reach max Z movement
+        #     if abs(relative_pos[2]) > 0.04:
+        #         print(f"DEBUG reached max movement, relative pos: {[f"{x:.3f}" for x in relative_pos]}")
+        #         self.done = True
+        #         self.state = "done"
+        #         self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
+        #         return
+
+        #     # Roll if TX flips sign or max Y movement reached
+        #     if abs(relative_pos[1]) >= 0.08:
+        #         self.max_y = True
+                
+        #     if self.tx_sign * np.sign(self.ft_ema[tx]) < 0 and not self.tx_flipped:
+        #         print(f"DEBUG tx flipped!")
+        #         self.tx_flipped = True
+
+        #     self.tx_sign = np.sign(self.ft_ema[tx])
+                
+        #     if self.max_y or self.tx_flipped:
+        #     # if (self.max_y or abs(self.ft_ema[tx]) < self.thresh["tx"]) and (self.ft_ema[fz] < self.thresh["fz_min"]):
+        #     # if (self.max_y or self.tx_flipped) and (self.ft_ema[fz] < self.thresh["fz_min"]):
+        #     # if (self.max_y or (self.tx_flipped and abs(self.ft_ema[tx]) < self.thresh["tx"])) and (self.ft_ema[fz] < self.thresh["fz_min"]):
+        #     # if (self.max_y or self.tx_flipped) and (self.ft_ema[fz] < self.thresh["fz_min"]):
+        #         # End if max roll
+        #         if ((abs(self.prev_roll_angle) > 150.0) 
+        #             and (np.sign(self.prev_roll_angle) * np.sign(relative_angle[2])) < 0):
+                    
+        #             print(f"DEBUG COULD NOT ALIGN ROLL, stopping. Relative pos: {[f"{x:.3f}" for x in relative_pos]}, relative angle: {[f"{x:.3f}" for x in relative_angle]}, prev angle: {self.prev_roll_angle:.3f}, rel angle: {relative_angle[2]:.3f}")
+        #             self.done = True
+        #             self.state = "done"
+        #             self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
+        #             return
+                
+        #         if abs(self.ft_ema[tz]) > self.thresh["tz"]:
+        #             print(f"DEBUG tz TOO HIGH! ENDING")
+        #             self.tz_flipped = True
+        #             self.done = True
+        #             self.state = "done"
+        #             self.controller.set_next_dq(v=np.zeros(3), w=np.zeros(3), world_frame=False)
+        #             return
+        #         elif self.ft_ema[fz] <= self.thresh["fz_min"]:
+        #             self.prev_roll_angle = relative_angle[2]
+        #             # print(f"DEBUG doing roll. Relative pos: {[f"{x:.3f}" for x in relative_pos]}, relative angle: {[f"{x:.3f}" for x in relative_angle]}, prev angle: {self.prev_roll_angle:.3f}, rel angle: {relative_angle[2]:.3f}")
+        #             self.tz_sign = np.sign(self.ft_ema[tz])
+        #             twist_roll = self.do_align_roll()
+                    
+        #         # self.tz_sign = np.sign(self.ft_ema[tz])
+        #     else:
+        #         twist_grab = self.do_align_y()
 
         # Sum up all the speed components
-        speed_total = twist_contact + twist_wiggle + twist_yaw + twist_pitch + twist_grab + twist_roll
+        speed_total = np.zeros(6)
+        twists_all: list[np.ndarray] = [twist_contact, twist_grab, twist_roll, twist_oneshot]
+        for t in twists_all:
+            speed_total += t
 
         # Apply speed
         self.controller.mode = "velocity"
         self.controller.set_next_dq(v=speed_total[:3], w=speed_total[3:], world_frame=False)
         self.prev_speed = speed_total.copy()
-        self.prev_wiggle = twist_wiggle.copy()
-        self.prev_yaw = twist_yaw.copy()
 
     # -----------------------------------------------------------------------------------------------------------
     def update_avg_ft(self) -> None:
         """ Update avg forces/torques with new sample """
-        self.ft_contact_sum = np.append(self.ft_contact_sum, self.ft_contact_wrist.reshape(1, 6), axis=0)
-        if self.ft_contact_sum.shape[0] >= (self.wiggles_before_align * self.wiggle_max):
-            self.ft_contact_sum = self.ft_contact_sum[1:]
         
-        self.ft_avg = np.average(self.ft_contact_sum, axis=0)
+        self.ft_buf[self.ft_idx] = self.ft_contact_wrist
+        self.ft_idx = (self.ft_idx + 1) % self.N
+        self.ft_avg = self.ft_buf.mean(axis=0)
         self.controller.ft_feeling = self.ft_avg.tolist()
 
     # -----------------------------------------------------------------------------------------------------------
@@ -405,113 +405,35 @@ class FSM:
         return twist_contact
 
     # -----------------------------------------------------------------------------------------------------------
-    def do_wiggle(self) -> NDArray[np.float64]:
-        """ 
-        Wiggle wrist in pitch and yaw to get feeling forces/torques
+    def test_align(self) -> NDArray[np.float64]:
 
-        Returns:
-            twist_wiggle: 6D twist to apply to wrist to wiggle in pitch and yaw
-        """
+        max_speed = 0.2
+        mult = 0.1
         
-        if self.wiggle_cntr == 0:
-            self.doing_wiggle = True
-            
-            if self.wiggle_total_cntr > self.wiggles_before_align:
-                self.aligned["yaw"] = True if abs(self.ft_avg[fy]) <= self.thresh["fy"] else False
-                self.aligned["pitch"] = True if abs(self.ft_avg[ty]) <= self.thresh["ty"] else False
-                print(f"DEBUG: WIGGLE fy(yaw) avg/ema/aligned: {self.ft_avg[fy]:.6f}/{self.ft_ema[fy]:.6f}/{self.aligned["yaw"]}, ty(pitch) avg/ema/aligned: {self.ft_avg[ty]:.6f}/{self.ft_ema[ty]:.6f}/{self.aligned["pitch"]}")
+        theta = math.atan2(self.ft_ema[fy], self.ft_ema[fz])
+        speed_theta = max_speed*math.tanh(mult*math.degrees(theta))
 
-                if self.aligned["yaw"] and self.aligned["pitch"]:
-                    print("Both axes aligned, stopping wiggle")
-                    self.align_pos_world, self.align_quat_world = self.controller.get_pos(link_name="wrist")
-                    self.doing_wiggle = False
-                    self.aligned["axes"] = True
-                    self.align_axes = False
-                    self.final_contact_pt = self.controller.get_cur_contact_pt()
-                    contact_dist = np.linalg.norm(self.final_contact_pt - self.initial_contact_pt)
-                    print(f"Initial contact pt: {[f"{x:.4f}" for x in self.initial_contact_pt]}, Final contact pt: {[f"{x:.4f}" for x in self.final_contact_pt]}, Contact pt dist: {contact_dist:.6f} m")
-
-                    return np.zeros(6)
-
-        self.wiggle_cntr += 1
-        self.wiggle_dir = np.sign(np.cos(2 * np.pi * self.wiggle_cntr / self.wiggle_max))
-
-        if self.wiggle_cntr > self.wiggle_max:
-            self.wiggle_cntr = 0
-            self.wiggle_total_cntr += 1
-            self.doing_wiggle = False
-
-        # Only start aligning once we have enough samples (self.wiggles_before_align * self.wiggle_max)
-        if not self.align_axes and (self.wiggle_total_cntr > self.wiggles_before_align):
-            self.align_axes = True
-            self.ft_ema = self.ft_avg
-
-        w_yaw = self.wiggle_w_yaw * self.wiggle_dir
-        w_pitch = self.wiggle_w_pitch * self.wiggle_dir
-        w: list[float] = [w_yaw, w_pitch, 0.0]
-        v: list[float] = [0.0, 0.0, 0.0]
-
-        twist_wiggle = np.array(v + w)
-        # print(f"DEBUG wiggle v: {v}, w: {w}, wiggle_cntr: {self.wiggle_cntr}, align_yaw: {self.align_yaw}")
-        return twist_wiggle
-
-    # -----------------------------------------------------------------------------------------------------------
-    def do_align_yaw(self) -> NDArray[np.floating[Any]]:
-        """
-        Align wrist's yaw axis with object based on Y force and X torque
-            Y force determines speed
-            X torque determines finger
-
-        Returns:
-            twist_yaw: 6D twist to apply to wrist to align yaw axis
-        """
+        gamma = math.atan2(self.ft_ema[fx], self.ft_ema[fz])
+        speed_gamma = -1*max_speed*math.tanh(mult*math.degrees(gamma))
         
-        speed = self.max_speed * math.tanh(self.beta["aln_yaw"] * self.ft_avg[fy])
-        w = np.array([speed, 0, 0])
-
+        w = np.array([speed_theta, speed_gamma, 0])
+        
         if self.ft_avg[tx] > 0:
             right_finger = True
         else:
             right_finger = False
 
         right_tip, left_tip = self.controller.get_fingertip_pos_wrist()
-        # r = (np.array(right_tip) + np.array(left_tip)) / 2
         r = np.array(right_tip) if right_finger else np.array(left_tip)
         r[0] = 0.0
         r = np.array([0.0, 0.0, r[2]])
-        v = -np.cross(w, r)
-        twist_yaw = np.concatenate((v, w))
-
-        # print(f"DEBUG yaw aligned: {self.aligned["yaw"]}, "
-        #       f"fy avg/ema/thr: {self.ft_avg[fy]:.6f}/{self.ft_ema[fy]:.6f}/{self.thresh["fy"]:.6f}, "
-        #       f"tx avg/ema: {self.ft_avg[tx]:.6f}/{self.ft_ema[tx]:.6f}/{self.thresh["tx"]:.6f}, "
-        #       f"twist: {[f"{x:.6f}" for x in twist_yaw]}")
         
-        return twist_yaw
-
-    # -----------------------------------------------------------------------------------------------------------
-    def do_align_pitch(self) -> NDArray[np.float64]:
-        """
-        Align wrist's pitch axis with object based on X force
-
-        Returns:
-            twist_pitch: 6D twist to apply to wrist to align pitch axis
-        """
-
-        speed = -1 * self.max_speed * math.tanh(self.beta["aln_pitch"] * self.ft_avg[ty])
-        if abs(speed) > self.max_speed:
-            speed = self.max_speed * np.sign(speed)
-        w = np.array([0, speed, 0])
-
-        right_tip, left_tip = self.controller.get_fingertip_pos_wrist()
-        r = (np.array(right_tip) + np.array(left_tip)) / 2
-        r = np.array([0, 0, r[2]])
         v = -np.cross(w, r)
+        twist_oneshot = np.concatenate((v, w))
 
-        twist_pitch = np.concatenate((v, w))
-        # print(f"DEBUG pch aligned: {self.aligned["pitch"]}: ty avg/ema/thr: {self.ft_avg[ty]:.6f}/{self.ft_ema[ty]:.6f}/{self.thresh["ty"]:.6f}, fx avg/ema/thr: {self.ft_avg[fx]:.6f}/{self.ft_ema[fx]:.6f}/{self.thresh["fx"]:.6f}, twist: {[f"{x:.6f}" for x in twist_pitch]}")
+        # print(f"DEBUG: theta: {theta:.4f}, speed_theta: {speed_theta:.4f}, speed_gamma: {speed_gamma:.4f}, twist_oneshot: {[f"{x:.4f}" for x in twist_oneshot]}")
 
-        return twist_pitch
+        return twist_oneshot
 
     # -----------------------------------------------------------------------------------------------------------
     def do_align_y(self) -> NDArray[np.float64]:
