@@ -1,8 +1,10 @@
-import math, time
+# import csv, math, os, time
 from collections import defaultdict
 import numpy as np
+# import pybullet as p
 from numpy.typing import NDArray
 from typing import TYPE_CHECKING, Any
+# p: Any = p
 if TYPE_CHECKING:
     from controller import Controller
 
@@ -37,9 +39,7 @@ class FSM:
         self.done = False
         self.touched_once = False
         self.is_touching = False
-        self.doing_wiggle = False
         self.align_axes = False
-        self.force_startup = True
 
         self.align_pos_world = np.zeros(3)
         self.align_quat_world = np.zeros(4)
@@ -53,9 +53,10 @@ class FSM:
         self.ft_avg = np.zeros((1, 6))
         self.alpha_ft_ema = 0.9
 
-        self.N = 100
+        self.N = 20
         self.ft_buf = np.zeros((self.N, 6))
         self.ft_idx = 0
+        self.ft_samples = 0
 
         self.kp = {
             "z_initial": 0.8,
@@ -105,7 +106,6 @@ class FSM:
         self.interactperceivestart = 0
         self.endtime = 0
 
-        self.testcntr = 0
         self.timers: dict[str, float] = defaultdict(float)
         self.loop_timers: dict[str, float] = defaultdict(float)
 
@@ -147,11 +147,11 @@ class FSM:
                 self.endtime = time.perf_counter()
                 print(f"FSM done. Total time: {self.endtime - self.fsmstart:.3f}s, interact/perceive time: {self.endtime - self.interactperceivestart:.3f}s")
                 self.controller.toggle_pause_sim(True)
+                # self.controller.shutdown_event.set()
 
-            case "test":
-                self.state_test()
 
             case _:
+                print("WARNING: Unknown FSM state.")
                 pass
 
         return self.timers
@@ -164,43 +164,6 @@ class FSM:
             self.timers[timer_name] = cur_time - self.loop_timers["prev_time"]
             self.loop_timers["prev_time"] = cur_time
 
-    def state_test(self) -> None:
-        maxcnt = 400
-        mydir = np.sign(np.cos(2 * np.pi * self.testcntr / maxcnt))
-
-        self.testcntr += 1
-        if self.testcntr >= maxcnt:
-            self.testcntr = 0
-
-        right_tip, left_tip = self.controller.get_fingertip_pos_wrist()
-        r = (np.array(right_tip) + np.array(left_tip)) / 2
-        
-        speed = 0.2
-
-        w_y = np.array([speed * mydir, 0, 0])
-        # w_y = np.array([0, 0, 0])
-        # r_y = np.array(left_tip)
-        # v_y = -np.cross(w_y, r_y)
-        v_y = -np.cross(w_y, r)
-        
-        w_p = np.array([0, speed * mydir, 0])
-        # w_p = np.array([0, 0, 0])
-        # r_p = (np.array(right_tip) + np.array(left_tip)) / 2
-        # r_p = np.array([0, 0, r_p[2]])
-        # v_p = -np.cross(w_p, r_p)
-        v_p = -np.cross(w_p, r)
-
-        w_y = np.zeros(3)
-        v_y = np.zeros(3)
-        # w_p = np.zeros(3)
-        # v_p = np.zeros(3)
-        
-        v = v_y + v_p
-        w = w_y + w_p
-        twist = np.concatenate((v, w))
-        
-        self.controller.mode = "velocity"
-        self.controller.set_next_dq(v=twist[:3], w=twist[3:], world_frame=False)
 
     # -----------------------------------------------------------------------------------------------------------
     def state_initial_pos(self) -> None:
@@ -219,8 +182,7 @@ class FSM:
         if self.controller.is_gripper_open():
             print(f"Gripper opened")
             self.state = "interact_perceive"
-            self.controller.toggle_pause_sim(True)
-            # self.state = "test"
+            # self.controller.toggle_pause_sim(True)  # skip pause for auto-run
 
         else:
             self.controller.open_gripper()
@@ -232,8 +194,8 @@ class FSM:
         
         1. Move in wrist's +Z direction to find object
         2. (Always on) Maintain light contact (Force Z) with object, increasing Z movement speed if force decreases
-        3. Wiggle wrist's pitch & yaw to get feeling force/torques
-        4. Align wrist's pitch and yaw axes with object based on feeling forces/torques
+        3. Continuously estimate contact geometry from force/torque data
+        4. Align wrist's pitch and yaw axes with object based on the estimate
         5. Once aligned, move in wrist's Y direction to slide along object & attempt to grab
         6. If max Y movement reached, adjust roll to attempt to grab
         7. If max Z movement reached after alignment, stop and assume object has been grasped
@@ -253,31 +215,8 @@ class FSM:
         twist_oneshot = np.zeros(6)
 
         if not self.aligned["axes"] and self.touched_once:
-        # if not self.aligned["axes"] and self.is_touching:
             self.update_avg_ft()
-            if self.force_startup:
-                if self.ft_idx >= self.N - 1:
-                    self.force_startup = False
-                    print("DEBUG startup done")
-            else:
-                # self.aligned["yaw"] = True if abs(self.ft_ema[fy]) <= self.thresh["fy"] else False
-                # self.aligned["pitch"] = True if abs(self.ft_ema[ty]) <= self.thresh["ty"] else False
-                if abs(self.ft_avg[fy]) <= 0.0005:
-                    self.aligned["yaw"] = True
-                else:
-                    self.aligned["yaw"] = False
-
-                if abs(self.ft_avg[fx]) <= 0.0005:
-                    self.aligned["pitch"] = True
-                else:
-                    self.aligned["pitch"] = False
-
-            if self.aligned["yaw"] and self.aligned["pitch"]:
-                print(f"DEBUG aligned! stopping ...")
-                self.state = "done"
-            else:
-                twist_oneshot = self.test_align()
-
+            twist_oneshot = self.test_align()
         # if self.aligned["axes"]:
 
         #     self.update_avg_ft()
@@ -350,7 +289,8 @@ class FSM:
         
         self.ft_buf[self.ft_idx] = self.ft_contact_wrist
         self.ft_idx = (self.ft_idx + 1) % self.N
-        self.ft_avg = self.ft_buf.mean(axis=0)
+        self.ft_samples = min(self.ft_samples + 1, self.N)
+        self.ft_avg = self.ft_buf[: self.ft_samples].mean(axis=0)
         self.controller.ft_feeling = self.ft_avg.tolist()
 
     # -----------------------------------------------------------------------------------------------------------
@@ -367,6 +307,9 @@ class FSM:
             self.is_touching = True
             if not self.touched_once:
                 self.initial_contact_pt = self.controller.get_cur_contact_pt()
+                self.ft_idx = 0
+                self.ft_samples = 0
+                self.ft_buf[:] = 0.0
                 self.touched_once = True
         else:
             self.is_touching = False
@@ -400,7 +343,6 @@ class FSM:
             speed = self.max_speed * np.sign(speed)
         twist_contact = np.array([0, 0, speed, 0, 0, 0])
 
-        # print(f"DEBUG contact: fz: {self.ft_contact_wrist[fz]:.4f}, fz_ema: {self.ft_ema[fz]:.4f}, speed: {speed:.4f}, kp: {kp:.4f}")
 
         return twist_contact
 
@@ -408,30 +350,35 @@ class FSM:
     def test_align(self) -> NDArray[np.float64]:
 
         max_speed = 0.2
-        mult = 0.1
-        
-        theta = math.atan2(self.ft_ema[fy], self.ft_ema[fz])
-        speed_theta = max_speed*math.tanh(mult*math.degrees(theta))
-
-        gamma = math.atan2(self.ft_ema[fx], self.ft_ema[fz])
-        speed_gamma = -1*max_speed*math.tanh(mult*math.degrees(gamma))
-        
-        w = np.array([speed_theta, speed_gamma, 0])
-        
-        if self.ft_avg[tx] > 0:
-            right_finger = True
-        else:
-            right_finger = False
+        mult = 0.05
 
         right_tip, left_tip = self.controller.get_fingertip_pos_wrist()
-        r = np.array(right_tip) if right_finger else np.array(left_tip)
-        r[0] = 0.0
-        r = np.array([0.0, 0.0, r[2]])
-        
+        right_finger = self.ft_avg[tx] > 0
+        align_r = np.array(right_tip if right_finger else left_tip)
+        align_r[0] = 0.0
+        alpha_0 = math.atan(-align_r[1] / align_r[2])
+        r_lever = math.sqrt(align_r[1]**2 + align_r[2]**2)
+                    
+        r = align_r
+        r_hypot = r_lever
+
+        # tx = r * Fn * sin (a0 - theta)
+        # theta = a0 - asin(tx/(r * Fn))
+        # Fn = sqrt (Fy^2 + Fz^2)
+        theta = alpha_0 - math.asin(self.ft_avg[tx] / (r_hypot * math.sqrt(self.ft_avg[fy]**2 + self.ft_avg[fz]**2)))
+        # ty = r * Fn * sin(phi)
+        # phi = asin(ty / (r * Fn))
+        phi = math.asin(self.ft_avg[ty] / (r_hypot * math.sqrt(self.ft_avg[fx]**2 + self.ft_avg[fz]**2)))
+
+        speed_theta = max_speed * math.tanh(mult * math.degrees(theta))
+        speed_phi = -1 * max_speed * math.tanh(mult * math.degrees(phi))
+        w = np.array([speed_theta, speed_phi, 0])
+
         v = -np.cross(w, r)
         twist_oneshot = np.concatenate((v, w))
 
-        # print(f"DEBUG: theta: {theta:.4f}, speed_theta: {speed_theta:.4f}, speed_gamma: {speed_gamma:.4f}, twist_oneshot: {[f"{x:.4f}" for x in twist_oneshot]}")
+        print(f"DEBUG theta: {math.degrees(theta)}, tx: {self.ft_avg[tx]}, phi: {math.degrees(phi)}, ty: {self.ft_avg[ty]}, twist: {[f"{x:.4f}, " for x in twist_oneshot]}")
+        # {[f"{x:.6f}" for x in twist_roll]}
 
         return twist_oneshot
 
