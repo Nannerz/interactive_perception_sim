@@ -32,6 +32,12 @@ class FTPlotter():
                     data_map[name] = {}
                 data_map[name][data_type] = 0
 
+        # Synthetic residual trace (comp - contact) = live gravity-compensation
+        # error, wherever both channels exist (fx..tz). Computed in animate().
+        for types in data_map.values():
+            if "comp" in types and "contact" in types:
+                types["resid"] = 0
+
         return data_map
 # -----------------------------------------------------------------------------------------------------------
     def run(self) -> None:
@@ -63,7 +69,11 @@ class FTPlotter():
             for i, name in enumerate(self.data_map):
                 for val in self.data_map[name]:
                     line = lines[(name, val)]
-                    y: np.ndarray[Any, Any] = df[f"{val}_{name}"].to_numpy(dtype=float) # type: ignore
+                    if val == "resid":
+                        y: np.ndarray[Any, Any] = (df[f"comp_{name}"].to_numpy(dtype=float)  # type: ignore
+                                                   - df[f"contact_{name}"].to_numpy(dtype=float))
+                    else:
+                        y = df[f"{val}_{name}"].to_numpy(dtype=float)  # type: ignore
                     line.set_data(x, y)
 
                 ax = axes[i]

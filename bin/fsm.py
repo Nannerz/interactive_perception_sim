@@ -5,6 +5,8 @@ import numpy as np
 from numpy.typing import NDArray
 from typing import TYPE_CHECKING, Any
 # p: Any = p
+import time
+import math
 if TYPE_CHECKING:
     from controller import Controller
 
@@ -48,7 +50,7 @@ class FSM:
         self.rel_angle_sum = np.zeros(3)
 
         # Force/torque
-        self.ft_contact_wrist = np.zeros(6)
+        self.ft_comp = np.zeros(6)
         self.ft_ema = np.zeros(6)
         self.ft_avg = np.zeros((1, 6))
         self.alpha_ft_ema = 0.9
@@ -105,6 +107,8 @@ class FSM:
         self.fsmstart = 0
         self.interactperceivestart = 0
         self.endtime = 0
+
+        self.testset = 0
 
         self.timers: dict[str, float] = defaultdict(float)
         self.loop_timers: dict[str, float] = defaultdict(float)
@@ -202,9 +206,9 @@ class FSM:
         8. If max Y, Z, and roll movement reached, stop and assume failure
         """
 
-        self.ft_contact_wrist = np.array(self.controller.ft_contact_wrist)
+        self.ft_comp = np.array(self.controller.ft_comp)
         alpha_ema = self.alpha_ft_ema
-        self.ft_ema = alpha_ema * self.ft_contact_wrist + (1 - alpha_ema) * self.ft_ema
+        self.ft_ema = alpha_ema * self.ft_comp + (1 - alpha_ema) * self.ft_ema
         self.controller.ft_ema = self.ft_ema.tolist()
 
         # Move in the z direction to maintain light contact with object
@@ -214,7 +218,16 @@ class FSM:
         twist_roll = np.zeros(6)
         twist_oneshot = np.zeros(6)
 
+
+        # if self.testset >= 400:
+        #     # Apply speed
+        #     self.controller.mode = "velocity"
+        #     self.controller.set_next_dq(v=np.array([0, 0, 0]), w=np.array([0, 0, 0]), world_frame=False)
+        #     # self.prev_speed = speed_total.copy()
+        #     return
+            
         if not self.aligned["axes"] and self.touched_once:
+            # self.testset += 1
             self.update_avg_ft()
             twist_oneshot = self.test_align()
         # if self.aligned["axes"]:
@@ -287,7 +300,7 @@ class FSM:
     def update_avg_ft(self) -> None:
         """ Update avg forces/torques with new sample """
         
-        self.ft_buf[self.ft_idx] = self.ft_contact_wrist
+        self.ft_buf[self.ft_idx] = self.ft_comp
         self.ft_idx = (self.ft_idx + 1) % self.N
         self.ft_samples = min(self.ft_samples + 1, self.N)
         self.ft_avg = self.ft_buf[: self.ft_samples].mean(axis=0)
@@ -303,7 +316,42 @@ class FSM:
         """
 
         # small offset so if we are just under, it's still "touching"
-        if self.ft_ema[fz] <= self.thresh["fz_min"] and self.ft_ema[fz] > self.thresh["fz_max"]:
+        # if self.ft_ema[fz] <= self.thresh["fz_min"] and self.ft_ema[fz] > self.thresh["fz_max"]:
+        #     self.is_touching = True
+        #     if not self.touched_once:
+        #         self.initial_contact_pt = self.controller.get_cur_contact_pt()
+        #         self.ft_idx = 0
+        #         self.ft_samples = 0
+        #         self.ft_buf[:] = 0.0
+        #         self.touched_once = True
+        # else:
+        #     self.is_touching = False
+
+        # if not self.touched_once:
+        #     dist = self.controller.get_closest_point()
+        #     if dist > 0.005:
+        #         kp = self.kp["z_initial"]
+        #     else:
+        #         kp = self.kp["z"]
+        # elif self.aligned["axes"]:
+        #     if self.ft_ema[fz] > self.thresh["fz_min"]:
+        #         if self.kp_cur < self.kp["grab"]:
+        #             self.kp_cur += (self.kp["grab"] - self.kp["grab_min"]) * self.recovery_rate
+        #         else:
+        #             self.kp_cur = self.kp["grab"]
+        #     else:
+        #         # if self.kp_cur > self.kp["grab_min"]:
+        #         #     self.kp_cur -= (self.kp["grab"] - self.kp["grab_min"]) * self.recovery_rate
+        #         # else:
+        #         #     self.kp_cur = self.kp["grab_min"]
+        #         self.kp_cur = self.kp["grab_min"]
+
+        #     kp = self.kp_cur
+        # else:
+        #     kp = self.kp["z"]
+
+        self.is_touching = False
+        if self.ft_ema[fz] <= -0.07:
             self.is_touching = True
             if not self.touched_once:
                 self.initial_contact_pt = self.controller.get_cur_contact_pt()
@@ -311,36 +359,14 @@ class FSM:
                 self.ft_samples = 0
                 self.ft_buf[:] = 0.0
                 self.touched_once = True
-        else:
-            self.is_touching = False
+            
 
-        if not self.touched_once:
-            dist = self.controller.get_closest_point()
-            if dist > 0.005:
-                kp = self.kp["z_initial"]
-            else:
-                kp = self.kp["z"]
-        elif self.aligned["axes"]:
-            if self.ft_ema[fz] > self.thresh["fz_min"]:
-                if self.kp_cur < self.kp["grab"]:
-                    self.kp_cur += (self.kp["grab"] - self.kp["grab_min"]) * self.recovery_rate
-                else:
-                    self.kp_cur = self.kp["grab"]
-            else:
-                # if self.kp_cur > self.kp["grab_min"]:
-                #     self.kp_cur -= (self.kp["grab"] - self.kp["grab_min"]) * self.recovery_rate
-                # else:
-                #     self.kp_cur = self.kp["grab_min"]
-                self.kp_cur = self.kp["grab_min"]
+        kp = 0.03
 
-            kp = self.kp_cur
-        else:
-            kp = self.kp["z"]
-
+        max_speed = 0.2
         force_diff = self.ft_ema[fz] - self.thresh["fz"]
-        speed = kp * force_diff
-        if abs(speed) > self.max_speed:
-            speed = self.max_speed * np.sign(speed)
+        # speed = max(-self.max_speed, min(self.max_speed, kp * force_diff))
+        speed = max(-max_speed, min(max_speed, kp * force_diff))
         twist_contact = np.array([0, 0, speed, 0, 0, 0])
 
 
@@ -349,8 +375,11 @@ class FSM:
     # -----------------------------------------------------------------------------------------------------------
     def test_align(self) -> NDArray[np.float64]:
 
+        # return np.zeros(6)
+
         max_speed = 0.2
-        mult = 0.05
+        mult_theta = 2.0
+        mult_phi = 2.0
 
         right_tip, left_tip = self.controller.get_fingertip_pos_wrist()
         right_finger = self.ft_avg[tx] > 0
@@ -358,25 +387,43 @@ class FSM:
         align_r[0] = 0.0
         alpha_0 = math.atan(-align_r[1] / align_r[2])
         r_lever = math.sqrt(align_r[1]**2 + align_r[2]**2)
-                    
+
         r = align_r
         r_hypot = r_lever
 
         # tx = r * Fn * sin (a0 - theta)
         # theta = a0 - asin(tx/(r * Fn))
         # Fn = sqrt (Fy^2 + Fz^2)
-        theta = alpha_0 - math.asin(self.ft_avg[tx] / (r_hypot * math.sqrt(self.ft_avg[fy]**2 + self.ft_avg[fz]**2)))
+        theta_denom = r_hypot * math.sqrt(self.ft_avg[fy]**2 + self.ft_avg[fz]**2)
+        if not theta_denom or theta_denom < 1e-12:
+            theta_denom = 1e-12
+        # Clamp: at light contact, measured tx can exceed r*Fn (the max torque a
+        # normal force Fn at lever r can produce), pushing asin out of [-1, 1].
+        # Saturating means theta maxes out at alpha_0 +/- pi/2 instead of crashing.
+        theta_arg = max(-1.0, min(1.0, self.ft_avg[tx] / theta_denom))
+        theta = alpha_0 - math.asin(theta_arg)
+        
         # ty = r * Fn * sin(phi)
         # phi = asin(ty / (r * Fn))
-        phi = math.asin(self.ft_avg[ty] / (r_hypot * math.sqrt(self.ft_avg[fx]**2 + self.ft_avg[fz]**2)))
+        # phi = math.asin(self.ft_avg[ty] / (align_r[2] * math.sqrt(self.ft_avg[fx]**2 + self.ft_avg[fz]**2)))
+        phi_denom = align_r[2] * math.sqrt(self.ft_avg[fx]**2 + self.ft_avg[fz]**2)
+        if not phi_denom or phi_denom < 1e-12:
+            phi_denom = 1e-12
 
-        speed_theta = max_speed * math.tanh(mult * math.degrees(theta))
-        speed_phi = -1 * max_speed * math.tanh(mult * math.degrees(phi))
+        phi_arg = max(-1, min(1.0, self.ft_avg[ty] / phi_denom))
+        phi = math.asin(phi_arg)
+
+
+        speed_theta = max(-max_speed, min(max_speed, mult_theta * theta))
+        speed_phi = max(-max_speed, min(max_speed, -1 * mult_phi * phi)) 
         w = np.array([speed_theta, speed_phi, 0])
 
         v = -np.cross(w, r)
         twist_oneshot = np.concatenate((v, w))
 
+        real_theta, real_phi = self.controller.get_surface_misalign()
+        print(f"ALIGN | theta calc={math.degrees(theta):7.2f} real={real_theta:7.2f} err={math.degrees(theta)-real_theta:7.2f} "
+              f"| phi calc={math.degrees(phi):7.2f} real={real_phi:7.2f} err={math.degrees(phi)-real_phi:7.2f}")
         print(f"DEBUG theta: {math.degrees(theta)}, tx: {self.ft_avg[tx]}, phi: {math.degrees(phi)}, ty: {self.ft_avg[ty]}, twist: {[f"{x:.4f}, " for x in twist_oneshot]}")
         # {[f"{x:.6f}" for x in twist_roll]}
 

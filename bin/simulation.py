@@ -34,7 +34,7 @@ class Simulation:
                 # allowedCcdPenetration=0.001,
                 # warmStartingFactor=0.95,
                 # contactBreakingThreshold=0.005,
-                useSplitImpulse=0,
+                useSplitImpulse=1,
                 # splitImpulsePenetrationThreshold=-0.005,
                 # splitImpulsePenetrationThreshold=-0.02,
             )
@@ -55,8 +55,10 @@ class Simulation:
                     linkIndex=link,
                     contactStiffness=15000.0,
                     contactDamping=1.0,
-                    lateralFriction=0.7,
-                    spinningFriction=0.1
+                    # lateralFriction=0.7,   # frictionless test
+                    # spinningFriction=0.1
+                    lateralFriction=0.0,
+                    spinningFriction=0.0
                 )
 
         if sim_obj is not None:
@@ -98,8 +100,10 @@ class Simulation:
                 dynargs = {
                     "contactStiffness": 4000.0,
                     "contactDamping": 1.0,
-                    "lateralFriction": 0.4,
-                    "spinningFriction": 0.1,
+                    # "lateralFriction": 0.4,   # frictionless test
+                    # "spinningFriction": 0.1,
+                    "lateralFriction": 0.0,
+                    "spinningFriction": 0.0,
                     "mass": 0.411
                     # "mass": 0.8
                 }
@@ -135,9 +139,13 @@ class Simulation:
                 globalScaling=objscale,
                 flags=objflags)
 
-            p.changeDynamics(bodyUniqueId=obj, 
+            p.changeDynamics(bodyUniqueId=obj,
                             linkIndex=-1,
                             **dynargs)
+
+            # frictionless test: weld the object to the world so it can't slide/spin
+            p.createConstraint(obj, -1, -1, -1, p.JOINT_FIXED,
+                               [0, 0, 0], [0, 0, 0], base_pos, childFrameOrientation=base_quat)
         except Exception as e:
             print(f"ERROR: Exception loading URDF object: {e}, exiting")
             sys.exit(1)

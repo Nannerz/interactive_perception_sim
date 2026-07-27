@@ -1,5 +1,5 @@
-import threading, os, csv, time, sys
-from collections import defaultdict
+import threading, os, csv, time, sys, json
+from collections import defaultdict, deque
 import pybullet as p
 import numpy as np
 from numpy.typing import NDArray
@@ -61,20 +61,32 @@ class Controller(threading.Thread):
         self.joint_upper_limits: list[float] = []
         self.joint_names: list[str] = []
         self.max_joint_velocities: list[float] = []
+        self.joint_effort_limits: list[float] = []
         self.movable_joint_idxs: list[int] = []
         self.arm_joint_idxs: list[int] = []
         self.idxs: dict[str, int] = {}
         self.get_idxs()
+
+        # Enable the wrist F/T sensor on the fixed flange joint (panda_joint8) and
+        # load the gravity/bias compensation model identified by calibrate_ft.py.
+        p.enableJointForceTorqueSensor(self.robot, self.idxs["flange"], enableSensor=1)
+        self.load_ft_calibration()
 
         self.num_movable_joints: int = len(self.movable_joint_idxs)
 
         # ===============================================================================
         # Variables to write data/plot files
         self.ft_names: list[str] = ["fx", "fy", "fz", "tx", "ty", "tz"]
-        self.ft_types: list[str] = ["contact_ft", "ema_ft", "feeling_ft"]
+        # contact_ft = exact contact-sum (ground truth), raw_ft = sensor reading,
+        # comp_ft = gravity-compensated sensor (the FSM control signal).
+        self.ft_types: list[str] = ["contact_ft", "raw_ft", "comp_ft", "ema_ft", "feeling_ft"]
         self.ft_keys: list[str] = [f"{name}_{type}" for type in self.ft_types for name in self.ft_names]
         self.ft: dict[str, float] = {ft_name: 0.0 for ft_name in self.ft_keys}
-        self.ft_contact_wrist: list[float] = [0.0] * 6
+        self.ft_contact_truth: list[float] = [0.0] * 6  # exact contact-sum, HAND frame (ground truth)
+        self.ft_raw: list[float] = [0.0] * 6            # raw sensor wrench, HAND frame
+        self.ft_comp: list[float] = [0.0] * 6           # gravity-compensated wrench, HAND frame (FSM input)
+        self.ft_comp_filt_n = 5                          # median-filter window (rejects 1-tick contact spikes)
+        self.ft_comp_buf: deque[list[float]] = deque(maxlen=self.ft_comp_filt_n)
         self.ft_ema: list[float] = [0.0] * 6
         self.ft_feeling: list[float] = [0.0] * 6
 
@@ -104,11 +116,14 @@ class Controller(threading.Thread):
         self.mode = "velocity"
         self.pause_sim = False
         self.next_dq = [0.0] * self.num_movable_joints
+        self.prev_dq_cmd = np.zeros(self.num_movable_joints)  # last applied velocity (accel limiting)
+        self.max_joint_accel = 15.0  # rad/s^2 (~Franka arm limit); bounds per-tick velocity change
         self.next_pos = [0.0] * self.num_movable_joints  # ik_values
         self.velocity_solver = osqp.OSQP()
         self.link_states: dict[str, Any] = {}
         self.movable_joint_states: dict[int, Any] = {}
         self.cur_contact_pt = np.zeros(3)
+        self.cur_contact_normal = np.array([0.0, 0.0, -1.0])  # mean surface normal, world (verify aid)
         self.printed_misalign = False
 
     # -----------------------------------------------------------------------------------------------------------
@@ -126,9 +141,12 @@ class Controller(threading.Thread):
                 self.joint_lower_limits.append(info[8])
                 self.joint_upper_limits.append(info[9])
                 self.max_joint_velocities.append(info[11])
+                self.joint_effort_limits.append(info[10])   # URDF effort: 87/87/87/87/12/12/12 arm, 20 fingers
             match name:
                 case "panda_grasptarget_hand":
                     self.idxs["ee"] = i
+                case "panda_joint8":
+                    self.idxs["flange"] = i  # panda_link8: fixed flange, F/T sensor mount frame
                 case "panda_hand_joint":
                     self.idxs["wrist"] = i
                 case "panda_finger_joint1":
@@ -140,9 +158,46 @@ class Controller(threading.Thread):
             if not "finger" in name and not "hand" in name:
                 self.arm_joint_idxs.append(i)
 
-        if not self.idxs.get("wrist") or not self.idxs.get("right") or not self.idxs.get("left") or not self.idxs.get("ee"):
-            print("Could not find all indices, exiting ...")
+        required = ("wrist", "right", "left", "ee", "flange")
+        if any(self.idxs.get(k) is None for k in required):
+            print(f"Could not find all indices ({self.idxs}), exiting ...")
             sys.exit(1)
+
+        # Links distal to the flange = the structure a wrist F/T sensor transmits:
+        # panda_link8 (flange), panda_hand, panda_leftfinger, panda_rightfinger.
+        self.distal_link_idxs: set[int] = {
+            self.idxs["flange"], self.idxs["wrist"], self.idxs["right"], self.idxs["left"]
+        }
+
+    # -----------------------------------------------------------------------------------------------------------
+    def load_ft_calibration(self) -> None:
+        """ Load the gravity/bias compensation model produced by bin/calibrate_ft.py.
+
+        The model lets us recover the external contact wrench from the raw sensor
+        reading:  contact = raw - (G @ ghat + b), where ghat is the gravity direction
+        in the hand frame. G (6x3) captures mass, COM, cross-axis sensitivity and
+        mount misalignment together; b (6) is the sensor bias.
+        Refuses to start if the calibration file is missing.
+        """
+        calib_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config", "ft_calibration.json")
+
+        if not os.path.exists(calib_path):
+            print(f"ERROR: F/T calibration not found at {calib_path}.")
+            print("       Run 'python bin/calibrate_ft.py' first, exiting ...")
+            sys.exit(1)
+
+        with open(calib_path, "r") as f:
+            calib = json.load(f)
+
+        self.gc_G: NDArray[np.float64] = np.array(calib["G"])   # 6x3 affine gravity map, hand frame
+        self.gc_b: NDArray[np.float64] = np.array(calib["b"])   # 6 sensor bias, hand frame
+
+        v = calib.get("verify", {})
+        rms_t = v.get("fit_rms", [0.0] * 6)[3:]
+        print(f"Loaded F/T affine gravity calibration: mass~{v.get('mass_fit', float('nan')):.4f} kg, "
+              f"torque fit RMS={[f'{x:.4f}' for x in rms_t]}")
 
     # -----------------------------------------------------------------------------------------------------------
     def initialize_plot_files(self) -> None:
@@ -162,7 +217,9 @@ class Controller(threading.Thread):
             self.speed[f"{name}_v_wrist"] = self.speed_wrist[i]
 
         for i, name in enumerate(self.ft_names):
-            self.ft[f"{name}_contact_ft"] = self.ft_contact_wrist[i]
+            self.ft[f"{name}_contact_ft"] = self.ft_contact_truth[i]
+            self.ft[f"{name}_raw_ft"] = self.ft_raw[i]
+            self.ft[f"{name}_comp_ft"] = self.ft_comp[i]
             self.ft[f"{name}_ema_ft"] = self.ft_ema[i]
             self.ft[f"{name}_feeling_ft"] = self.ft_feeling[i]
 
@@ -215,86 +272,112 @@ class Controller(threading.Thread):
 
     # -----------------------------------------------------------------------------------------------------------
     def get_contact_ft(self) -> None:
-        """ Get current contact points and sum forces/torques on wrist's position, this is our "wrist sensor" """
-        
-        contact_pts = p.getContactPoints(self.robot, self.sim.obj)
-        if len(contact_pts) <= 0:
-            self.ft_contact_wrist = [0.0] * 6
-            return
-        
-        ls = self.link_states["wrist"]
-        wrist_pos, wrist_quat = ls[4], ls[5]
-        wrist_pos = np.array(wrist_pos)
+        """ Compute the wrist F/T sensor channels, all in the HAND frame about the
+        flange origin (which coincides in world with the hand-link origin):
 
-        rot_wrist_to_world = np.array(p.getMatrixFromQuaternion(wrist_quat)).reshape(3, 3)
-        rot_world_to_wrist = rot_wrist_to_world.T
+          ft_raw           : raw sensor wrench from the fixed-joint F/T sensor on
+                             panda_joint8 (external contact + gravity + inertia + bias).
+          ft_comp          : ft_raw minus the gravity/bias model = realistic gravity-
+                             compensated contact estimate. This is the FSM control input.
+          ft_contact_truth : privileged exact contact-sum over the distal links
+                             (gravity/inertia free). Ground truth to validate ft_comp.
 
+        Health check: ft_comp - ft_contact_truth is the gravity-compensation error.
+        """
+        ls_hand = self.link_states["wrist"]
+        ls_flange = self.link_states["flange"]
+        sensor_pos = np.array(ls_flange[4])  # flange origin == hand origin in world
+        rot_hand_to_world = np.array(p.getMatrixFromQuaternion(ls_hand[5])).reshape(3, 3)
+        rot_flange_to_world = np.array(p.getMatrixFromQuaternion(ls_flange[5])).reshape(3, 3)
+        rot_world_to_hand = rot_hand_to_world.T
+
+        # ---- Raw channel: fixed-joint reaction (flange frame) -> hand frame ----
+        # Negated so the sensor reports the wrench applied TO the distal body
+        # (force-on-robot convention), matching calibrate_ft.py and ft_contact_truth.
+        reaction = -np.array(p.getJointState(self.robot, self.idxs["flange"])[2])
+        f_raw = rot_world_to_hand @ (rot_flange_to_world @ reaction[:3])
+        t_raw = rot_world_to_hand @ (rot_flange_to_world @ reaction[3:])
+        self.ft_raw = list(f_raw) + list(t_raw)
+
+        # ---- Compensated channel: subtract the affine gravity model (hand frame) ----
+        ghat = rot_world_to_hand @ np.array([0.0, 0.0, -1.0])   # gravity direction in hand frame
+        grav_wrench = self.gc_G @ ghat + self.gc_b              # affine gravity + bias map
+        self.ft_comp = list(np.concatenate([f_raw, t_raw]) - grav_wrench)
+
+        # Median filter: reject isolated single-tick contact-transient impulses (soft-
+        # contact solver spikes the joint reaction registers but which aren't real
+        # sustained contact) before the FSM consumes comp. ft_raw is left untouched so
+        # the physical sensor's spikes stay visible on the plot.
+        self.ft_comp_buf.append(self.ft_comp)
+        self.ft_comp = np.median(np.array(self.ft_comp_buf), axis=0).tolist()
+
+        # ---- Truth channel: exact contact-sum over distal links (hand frame) ----
         total_force_world = np.zeros(3)
         total_torque_world = np.zeros(3)
-        contact_pos = np.zeros(3)
+        total_normal = np.zeros(3)
+        first_distal_pt = None
         cntr = 0
-        self.cur_contact_pt = np.array(contact_pts[0][6])
-
-        if not self.printed_misalign:
-            self.get_misalign(contact_pts[0])
-            
-        for pt in contact_pts:
+        for pt in p.getContactPoints(self.robot):  # robot vs ANY body
+            if pt[3] not in self.distal_link_idxs or pt[2] == self.robot:
+                continue  # keep only distal-link contacts, skip self-collisions
             cntr += 1
-            contact_pos = np.array(pt[5])
-            normal = np.array(pt[7])
-            fn = pt[9]
+            if first_distal_pt is None:
+                first_distal_pt = pt
 
-            lateral_dir1 = np.array(pt[11])
-            f_lat1 = pt[10]
-            lateral_dir2 = np.array(pt[13])
-            f_lat2 = pt[12]
-
-            contact_force = fn * normal + f_lat1 * lateral_dir1 + f_lat2 * lateral_dir2
-            
-            r = contact_pos - wrist_pos
-            torque = np.cross(r, contact_force)
+            contact_pos = np.array(pt[5])  # positionOnA (robot surface, world)
+            normal = np.array(pt[7])       # contactNormalOnB, points other -> robot
+            total_normal += normal
+            contact_force = pt[9] * normal + pt[10] * np.array(pt[11]) + pt[12] * np.array(pt[13])
 
             total_force_world += contact_force
-            total_torque_world += torque
+            total_torque_world += np.cross(contact_pos - sensor_pos, contact_force)
 
-            if self.print_debug:
-                link = pt[3]
-                print(f"DEBUG contact: link: {link}, cntr: {cntr}, "
-                    f"norm: {[f"{x:.6f}" for x in rot_world_to_wrist @ (fn * normal)]}, "
-                    f"ff1: {[f"{x:.6f}" for x in rot_world_to_wrist @ (f_lat1 * lateral_dir1)]}, "
-                    f"ff2: {[f"{x:.6f}" for x in rot_world_to_wrist @ (f_lat2 * lateral_dir2)]}, "
-                    f"total: {[f"{x:.6f}" for x in rot_world_to_wrist @ total_force_world]}")
-
-
-        total_force_local = rot_world_to_wrist @ total_force_world
-        total_torque_local = rot_world_to_wrist @ total_torque_world
-
-        self.ft_contact_wrist = list(total_force_local) + list(total_torque_local)
+        if cntr == 0:
+            self.ft_contact_truth = [0.0] * 6
+        else:
+            self.cur_contact_pt = np.array(first_distal_pt[6])
+            nrm = float(np.linalg.norm(total_normal))
+            if nrm > 1e-9:
+                self.cur_contact_normal = total_normal / nrm   # mean surface normal (world)
+            if not self.printed_misalign:
+                self.get_misalign(first_distal_pt)
+            self.ft_contact_truth = (list(rot_world_to_hand @ total_force_world)
+                                     + list(rot_world_to_hand @ total_torque_world))
 
         if self.print_debug:
-            print(f"DEBUG: contact points: {cntr}, total force wrist: {[f'{x:.4f}' for x in self.ft_contact_wrist]}")
+            print(f"DEBUG ft | raw: {[f'{x:.3f}' for x in self.ft_raw]} "
+                  f"comp: {[f'{x:.3f}' for x in self.ft_comp]} "
+                  f"truth: {[f'{x:.3f}' for x in self.ft_contact_truth]}")
 
-        # Draw debug line
+        # Draw compensated-wrench arrows at the flange origin (hand frame axes)
         if self.draw_debug:
-            # debug direction
-            start_pos = contact_pos
-
             ft_names = ["x", "y", "z"]
             for i in range(6):
                 line_local = np.zeros(3)
-                line_local[i % 3] = self.ft_contact_wrist[i]
-                line_world = rot_wrist_to_world @ line_local
-                end_pos = start_pos + line_world
-                
+                line_local[i % 3] = self.ft_comp[i]
+                end_pos = sensor_pos + rot_hand_to_world @ line_local
+
                 linecolor = [0.8, 0.0, 0.0] if i < 3 else [0.0, 0.0, 0.8]
                 name = f"F_wrist_{ft_names[i]}" if i < 3 else f"T_wrist_{ft_names[i % 3]}"
 
                 kwargs: dict[str, Any] = {"lineColorRGB": linecolor, "lineWidth": 8, "lifeTime": 0}
-                self.update_debug_line(name, start_pos, end_pos, kwargs, name)
+                self.update_debug_line(name, sensor_pos, end_pos, kwargs, name)
     # -----------------------------------------------------------------------------------------------------------
     def get_cur_contact_pt(self) -> NDArray[np.float64]:
         """ Get current contact point in world frame """
         return self.cur_contact_pt
+
+    # -----------------------------------------------------------------------------------------------------------
+    def get_surface_misalign(self) -> tuple[float, float]:
+        """ Ground-truth surface misalignment (deg) between the hand approach axis and
+            the object surface normal, decomposed like test_align: theta in the y-z
+            plane, phi in the x-z plane (both -> 0 when aligned). Uses the measured
+            contact normal -- a verification aid, NOT used by the control algorithm. """
+        R_hand = np.array(p.getMatrixFromQuaternion(self.link_states["wrist"][5])).reshape(3, 3)
+        n = R_hand.T @ self.cur_contact_normal      # surface normal in the hand frame
+        real_theta = float(np.degrees(np.arctan2(n[1], -n[2])))
+        real_phi = float(np.degrees(np.arctan2(n[0], -n[2])))
+        return real_theta, real_phi
 
     # -----------------------------------------------------------------------------------------------------------
     def get_closest_point(self) -> float:
@@ -317,20 +400,28 @@ class Controller(threading.Thread):
             controlMode=p.VELOCITY_CONTROL,
             targetVelocities=[0.0] * self.num_movable_joints,
         )
+        self.prev_dq_cmd = np.zeros(self.num_movable_joints)
 
     # -----------------------------------------------------------------------------------------------------------
     def apply_next_dq(self) -> None:
-        """ Apply next_dq velocities to robot. High force (100) is used to prevent slipping """
-        
+        """ Apply next_dq velocities to the robot, rate-limited to a realistic joint
+            acceleration. Bounds the per-tick change in commanded velocity so the arm
+            can't reverse velocity in a single step -- the source of the unphysical
+            (~30 g) inertial spikes at the wrist F/T sensor. """
+
+        max_dv = self.max_joint_accel * self.interval
+        dq_cmd = np.clip(np.array(self.next_dq), self.prev_dq_cmd - max_dv, self.prev_dq_cmd + max_dv)
+        self.prev_dq_cmd = dq_cmd.copy()
+
         p.setJointMotorControlArray(
             bodyIndex=self.robot,
             jointIndices=self.movable_joint_idxs,
             controlMode=p.VELOCITY_CONTROL,
-            targetVelocities=self.next_dq,
+            targetVelocities=dq_cmd.tolist(),
             velocityGains=[1.0] * self.num_movable_joints,
-            forces = [100] * self.num_movable_joints,
+            forces=self.joint_effort_limits,
         )
-        
+
         self.next_dq = [0.0] * self.num_movable_joints
 
     # -----------------------------------------------------------------------------------------------------------
@@ -343,7 +434,7 @@ class Controller(threading.Thread):
             controlMode=p.POSITION_CONTROL,
             targetPositions=self.next_pos,
             positionGains=[0.7] * self.num_movable_joints,
-            forces = [100] * self.num_movable_joints,
+            forces = self.joint_effort_limits,
         )
         self.draw_dq_debug(link_name="wrist")
 

@@ -12,3 +12,6 @@ mujoco*
 uninstall.txt
 mjc*
 data
+*md
+docs/
+tests/
